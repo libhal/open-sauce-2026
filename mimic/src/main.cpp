@@ -13,554 +13,479 @@
 // limitations under the License.
 
 #include <cinttypes>
-#include <cstddef>
-#include <cstdint>
 
-#include <array>
-#include <bitset>
-#include <utility>
+import std;
 
-#include <libhal-actuator/smart_servo/rmd/drc_v2.hpp>
-#include <libhal-expander/tca9548a.hpp>
-#include <libhal-sensor/as5600.hpp>
-#include <libhal-util/map.hpp>
-#include <libhal-util/serial.hpp>
-#include <libhal-util/steady_clock.hpp>
-#include <libhal/error.hpp>
-#include <libhal/input_pin.hpp>
-#include <libhal/pointers.hpp>
-#include <libhal/pwm.hpp>
-#include <libhal/serial.hpp>
-#include <libhal/steady_clock.hpp>
-#include <libhal/units.hpp>
+import hal;
+import hal.util;
+import hal.actuator;
+import hal.expander;
+import hal.sensor;
+import resource_list;
 
-#include <dynamixel.hpp>
-#include <resource_list.hpp>
+namespace {
+using namespace std::chrono_literals;
+using namespace mp_units::angular::unit_symbols;
+using mp_units::si::unit_symbols::min;
+using mp_units::si::unit_symbols::s;
 
-#define KEEP_MIMIC true
-#define KEEP_ARM true
-#define KEEP_PUMP true
+// ANSI escape codes for the terminal
+/// Clears the screen and moves the cursor to the top left
+constexpr std::string_view clear_screen = "\x1B[2J\x1B[H";
+/// Moves the cursor to the top left without clearing, to avoid flicker
+constexpr std::string_view cursor_home = "\x1B[H";
 
-#if KEEP_ARM
-#define ARM_INFO(status) status
-#define NO_ARM_INFO ""
-#else
-#define ARM_INFO(status) 0
-#define NO_ARM_INFO ""
-#endif
-
-// ANSI Escape Codes for terminal manipulation
-// Clears screen and moves cursor to top-left
-#define CLEAR_SCREEN "\x1B[2J\x1B[H"
-// Moves cursor to top-left without clearing (prevents flickering)
-#define CURSOR_HOME "\x1B[H"
-
-struct angle_select
+/// How the latest exchange with a device went
+enum class status : hal::u8
 {
-  enum angle_names : uint8_t
-  {
-    spin = 0,
-    shoulder_angle = 1,
-    elbow_angle = 2,
-    wrist_angle = 3,
-    t_spin = 4,
-    t_shoulder = 5,
-    t_elbow = 6,
-    t_wrist = 7
-  };
+  /// Nothing has been sent to the device yet
+  waiting,
+  ok,
+  /// The encoder is there, but its magnet isn't
+  no_magnet,
+  /// Nothing answers at the device's address
+  missing,
+  timed_out,
+  io_error,
+  unknown,
 };
 
-hal::degrees process_angle(hal::degrees p_angle, hal::degrees p_servo_center)
+constexpr char const* emoji(status p_status)
 {
-  hal::degrees const sensor_center = 270.0f;
-  // sensor cycles back to 0, but limit to only 180 degrees
-  if (p_angle < 15.0f) {
-    p_angle = 360.0f;
+  switch (p_status) {
+    case status::waiting:
+      return "❌";
+    case status::ok:
+      return "✅";
+    case status::no_magnet:
+      return "🧲";
+    case status::missing:
+      return "🔌";
+    case status::timed_out:
+      return "⏰";
+    case status::io_error:
+      return "📡";
+    case status::unknown:
+      break;
   }
-  p_angle = std::clamp(p_angle, 180.0f, 360.0f);
-  hal::degrees angle_diff = sensor_center - p_angle;
-  return p_servo_center - angle_diff;
+  return "⁉️";
 }
 
-hal::degrees process_throttle_angle(hal::degrees p_angle,
-                                    hal::degrees p_servo_center)
+/**
+ * @brief Talk to a device, so that a failure doesn't stop the rest of the arm
+ *
+ * @param p_exchange - talks to the device, and returns how it went
+ * @return status - what `p_exchange` returned, or the error it threw
+ */
+template<typename Exchange>
+status attempt(Exchange p_exchange)
 {
-  hal::degrees const sensor_center = 180.0f;
-  p_angle = std::clamp(p_angle, 90.0f, 270.0f);
-  hal::degrees angle_diff = sensor_center - p_angle;
-  return p_servo_center + angle_diff;
+  try {
+    return p_exchange();
+  } catch (hal::no_such_device const&) {
+    return status::missing;
+  } catch (hal::timed_out const&) {
+    return status::timed_out;
+  } catch (hal::io_error const&) {
+    return status::io_error;
+  } catch (...) {
+    return status::unknown;
+  }
 }
 
-struct input_pin_inverter : public hal::input_pin
+/// An AS5600 magnetic encoder on one port of the controllers' I2C mux
+class encoder
 {
-  input_pin_inverter(hal::strong_ptr<hal::input_pin> const& p_input_pin)
-    : m_input_pin(p_input_pin)
+public:
+  encoder(hal::ref<hal::expander::tca9548a> p_mux [[clang::lifetimebound]],
+          hal::u8 p_port)
+    : m_i2c(p_mux, static_cast<hal::byte>(1U << p_port))
   {
   }
 
-  void driver_configure(hal::input_pin::settings const& p_settings)
+  /**
+   * @brief Read the magnet's angle
+   *
+   * @return std::optional<hal::microdegrees> - the angle, from 0 up to 360
+   * degrees, or nothing if no magnet is detected
+   * @throws hal::no_such_device - if the encoder isn't connected
+   * @throws hal::io_error - on an I2C bus error
+   * @throws hal::timed_out - if a transaction doesn't finish in time
+   */
+  std::optional<hal::microdegrees> read()
   {
-    m_input_pin->configure(p_settings);
+    // The driver's constructor talks to the chip. Constructing it here lets
+    // the arm start, and keep running, without one of its encoders.
+    if (not m_sensor) {
+      m_sensor.emplace(m_i2c);
+    }
+    if (not m_sensor->status().detected) {
+      return std::nullopt;
+    }
+    constexpr hal::microdegrees full_turn = 360 * deg;
+    constexpr hal::i64 counts_per_turn = 4'096;
+    return (full_turn * m_sensor->read()) / counts_per_turn;
   }
 
-  bool driver_level()
-  {
-    return !m_input_pin->level();
-  }
-
-  hal::strong_ptr<hal::input_pin> m_input_pin;
+private:
+  hal::expander::tca9548a::i2c m_i2c;
+  std::optional<hal::sensor::as5600> m_sensor;
 };
 
-// Pump states for the dashboard
-enum class pump_state
+/// How far a controller's base encoder has turned since its first reading
+class base_rotation
+{
+public:
+  /**
+   * @brief Follow the encoder to a new angle
+   *
+   * @param p_angle - the encoder's angle, which wraps at 360 degrees
+   * @return hal::microdegrees - where the arm's base should be. It turns the
+   * opposite way to the encoder.
+   */
+  hal::microdegrees update(hal::microdegrees p_angle)
+  {
+    constexpr hal::microdegrees full_turn = 360 * deg;
+    constexpr hal::microdegrees near_start = 45 * deg;
+    constexpr hal::microdegrees near_end = 315 * deg;
+
+    if (not m_start) {
+      m_start = p_angle;
+      m_previous = p_angle;
+    }
+    if ((m_previous > near_end) and (p_angle < near_start)) {
+      m_turns--;
+    } else if ((m_previous < near_start) and (p_angle > near_end)) {
+      m_turns++;
+    }
+    m_previous = p_angle;
+    return (m_turns * full_turn) - (p_angle - *m_start);
+  }
+
+private:
+  std::optional<hal::microdegrees> m_start;
+  hal::microdegrees m_previous = 0 * deg;
+  hal::i64 m_turns = 0;
+};
+
+/// The servos' middle position. The shoulder's two servos face each other, so
+/// this is also where they mirror.
+constexpr hal::microdegrees servo_center = 150 * deg;
+
+/// The servo position for an angle of the mimic controller
+hal::microdegrees mimic_to_servo(hal::microdegrees p_angle)
+{
+  constexpr hal::microdegrees sensor_center = 270 * deg;
+  // The joint moves from 180 to 360 degrees. Just past its end the sensor
+  // wraps to 0.
+  if (p_angle < 15 * deg) {
+    p_angle = 360 * deg;
+  }
+  p_angle = std::clamp<hal::microdegrees>(p_angle, 180 * deg, 360 * deg);
+  return servo_center + (p_angle - sensor_center);
+}
+
+/// The servo position for an angle of the throttle controller
+hal::microdegrees throttle_to_servo(hal::microdegrees p_angle)
+{
+  constexpr hal::microdegrees sensor_center = 180 * deg;
+  p_angle = std::clamp<hal::microdegrees>(p_angle, 90 * deg, 270 * deg);
+  return servo_center - (p_angle - sensor_center);
+}
+
+/// One of the two controllers the arm can follow
+struct controller
+{
+  /// Converts a joint encoder's angle to a servo position
+  using to_servo_t = hal::microdegrees(hal::microdegrees);
+
+  /// The controller whose base encoder is on `p_first_port` of the mux, with
+  /// the shoulder, elbow and wrist on the three ports after it
+  controller(hal::ref<hal::expander::tca9548a> p_mux [[clang::lifetimebound]],
+             hal::u8 p_first_port,
+             to_servo_t& p_to_servo)
+    : base(p_mux, p_first_port)
+    , shoulder(p_mux, p_first_port + 1)
+    , elbow(p_mux, p_first_port + 2)
+    , wrist(p_mux, p_first_port + 3)
+    , to_servo(p_to_servo)
+  {
+  }
+
+  encoder base;
+  encoder shoulder;
+  encoder elbow;
+  encoder wrist;
+  base_rotation rotation;
+  to_servo_t& to_servo;
+};
+
+/// Where a joint should be, and how its devices are doing
+struct joint
+{
+  hal::microdegrees target;
+  status sensor = status::waiting;
+  status motor = status::waiting;
+
+  /**
+   * @brief Move the target to where a controller's encoder is
+   *
+   * Without a reading, the target stays where it was.
+   *
+   * @param p_encoder - the controller's encoder for this joint
+   * @param p_to_target - converts the encoder's angle to the joint's position
+   */
+  template<typename Conversion>
+  void follow(encoder& p_encoder, Conversion p_to_target)
+  {
+    sensor = attempt([&] {
+      auto const angle = p_encoder.read();
+      if (not angle) {
+        return status::no_magnet;
+      }
+      target = p_to_target(*angle);
+      return status::ok;
+    });
+  }
+};
+
+using servo = hal::actuator::dynamixel::servo;
+
+/// Queue a shoulder servo's move. If the servo shut down from an overload,
+/// start it again at full torque.
+status queue_shoulder(servo& p_servo, hal::microdegrees p_position)
+{
+  return attempt([&] {
+    p_servo.queue_position(p_position);
+    if (p_servo.error().overload()) {
+      p_servo.torque_enable(false);
+      p_servo.torque_limit(1.0f);
+      p_servo.torque_enable(true);
+      p_servo.queue_position(p_position);
+    }
+    return status::ok;
+  });
+}
+
+/// What the pump is doing
+enum class pump_state : hal::u8
 {
   idle,
   pumping,
-  atmosphere
+  /// The pump just stopped, and the valve is open for a few seconds
+  venting,
 };
+
+constexpr std::string_view label(pump_state p_state)
+{
+  switch (p_state) {
+    case pump_state::pumping:
+      return "🫳 [PUMPING]";
+    case pump_state::venting:
+      return "🌬️ [VENTING] ";
+    case pump_state::idle:
+      break;
+  }
+  return "💤 [IDLE]    ";
+}
+
+/// Print a joint's line of the dashboard: the target, the servo's error flags,
+/// then how the motor and the controller's encoder are doing
+void print_joint(hal::serial& p_console,
+                 char const* p_name,
+                 joint const& p_joint,
+                 hal::byte p_error_flags)
+{
+  hal::print<96>(p_console,
+                 " %-6s %5" PRId64 "° [0x%02" PRIX8 "] %s %s \n",
+                 p_name,
+                 hal::to_degrees(p_joint.target).numerical_value_in(deg),
+                 p_error_flags,
+                 emoji(p_joint.motor),
+                 emoji(p_joint.sensor));
+}
+}  // namespace
 
 int main()
 {
-  using namespace std::chrono_literals;
-  using namespace hal::literals;
-
+  // Set first, so that a failure while initializing the platform blinks too
+  std::set_terminate(terminate_handler);
   initialize_platform();
 
   auto const clock = resources::clock();
   auto const console = resources::console();
-  hal::print(*console, "OpenSauce Mimic/Robot Arm Application Starting...\n");
+  hal::write(*console, "OpenSauce Mimic/Robot Arm Application Starting...\n");
 
-  auto const i2c = resources::i2c();
-  auto const uart = resources::uart2();
-  // Connected to G0 on micromod
-  auto const pump_button_inverted = resources::pump_button();
-  input_pin_inverter pump_button(pump_button_inverted);
-  // Connected to G1 on micromod
-  auto const pump_power = resources::pump_power();
-  pump_button.configure({ .resistor = hal::pin_resistor::pull_up });
-  // Connected to G2 on micromod
-  auto const valve_open = resources::valve_control();
-  // Connected to G4 on micromod
-  auto const control_switch = resources::control_switch();
-  control_switch->configure({ .resistor = hal::pin_resistor::pull_up });
   auto const status_led = resources::status_led();
-  hal::print(*console, "Acquired all resources prior to can...\n");
-  auto const can_transceiver = resources::can_transceiver();
-  auto const can_bus_manager = resources::can_bus_manager();
-  auto const can_identifier_filter = resources::can_identifier_filter();
-  hal::print(*console, "All resources acquired!\n");
+  auto const control_switch = resources::control_switch();
+  auto const pump_button = resources::pump_button();
+  auto const pump_power = resources::pump_power();
+  auto const valve_open = resources::valve_control();
 
-  // Needs to be set to this baud rate to work with the default firmware CAN
-  // baud rate.
-  can_bus_manager->baud_rate(1.0_MHz);
-  hal::print(*console, "Set can baud rate to 1 MHz\n");
+  // Only main() uses the drivers, so they need no real locks
+  hal::no_op_lock lock;
 
-  constexpr char const* success = "✅";
-  [[maybe_unused]] constexpr char const* timeout = "⏰";
-  [[maybe_unused]] constexpr char const* io_error = "📡";
-  [[maybe_unused]] constexpr char const* unkown = "⁉️";
-
-  char const* e_status = "❌";
-  char const* w_status = "❌";
-  char const* s_status = "❌";
-  char const* o_status = "❌";
-  [[maybe_unused]] char const* b_status = "✅";  // Bus is usually active/ready
-
-  pump_state current_pump_mode = pump_state::idle;
-
-  hal::degrees spin_offset = 0;
-  hal::degrees t_spin_offset = 0;
-
-#if KEEP_PUMP
   // ===========================================================================
-  // Setup Pump
+  // Set up the robotic arm
   // ===========================================================================
-  pump_power->level(false);
-  valve_open->level(false);
-  constexpr auto inflation_time = 4s;
-  auto inflation_deadline = clock->uptime();
-#endif
-  // ===========================================================================
-  // Setup Robotic Arm
-  // ===========================================================================
+  hal::write(*console, "Starting the base motor...\n");
+  // An RMD-X7, whose gearbox turns the output once per 6 turns of the motor
+  hal::actuator::rmd_drc base_motor(resources::can_transceiver(),
+                                    resources::can_interrupt(),
+                                    *resources::base_filter(),
+                                    clock,
+                                    lock,
+                                    { .id = 1, .gear_ratio = 6 });
 
-#if KEEP_ARM
-  // ===========================================================================
-  // Setup Robotic Arm
-  // ===========================================================================
-  hal::print(*console, "Starting RMD DRC v2 initialization...\n");
-  // Setup spin servo which uses the RMD-X7
-  hal::actuator::rmd_drc_v2 spin_servo(
-    *can_transceiver, *can_identifier_filter, *clock, 6.0f, 0x141);
+  hal::write(*console, "Starting the servos...\n");
+  hal::actuator::dynamixel servo_bus(
+    resources::servo_serial(), clock, lock, {});
+  servo shoulder_lead_servo(servo_bus, 1);
+  servo shoulder_support_servo(servo_bus, 2);
+  servo elbow_servo(servo_bus, 3);
+  servo wrist_servo(servo_bus, 4);
 
-  hal::print(*console, "RMD DRC v2 initialized!\n");
-
-  constexpr hal::actuator::dynamixel_servo_protocol_1::config wrist_config = {
-    .servo = hal::actuator::dynamixel_servo::rx,
-    .baud_rate = 57600,
-    .id = 4,
-    .min_angle = 60,
-    .max_angle = 240,
-    .response_timeout = 200ms
-  };
-  constexpr hal::actuator::dynamixel_servo_protocol_1::config elbow_config = {
-    .servo = hal::actuator::dynamixel_servo::rx,
-    .baud_rate = 57600,
-    .id = 3,
-    .min_angle = 60,
-    .max_angle = 240,
-  };
-  constexpr hal::actuator::dynamixel_servo_protocol_1::config
-    shoulder_lead_config = {
-      .servo = hal::actuator::dynamixel_servo::rx,
-      .baud_rate = 57600,
-      .id = 1,
-      .min_angle = 60,
-      .max_angle = 240,
-    };
-  constexpr hal::actuator::dynamixel_servo_protocol_1::config
-    shoulder_opposite_config = {
-      .servo = hal::actuator::dynamixel_servo::rx,
-      .baud_rate = 57600,
-      .id = 2,
-      .min_angle = 60,
-      .max_angle = 240,
-    };
-
-  hal::print(*console, "Starting Dynamixel Initialization...\n");
-
-  auto shoulder_lead_servo = hal::actuator::dynamixel_servo_protocol_1(
-    uart, clock, shoulder_lead_config);
-  hal::print(*console, "lead servo initialized\n");
-
-  auto shoulder_support_servo = hal::actuator::dynamixel_servo_protocol_1(
-    uart, clock, shoulder_opposite_config);
-  hal::print(*console, "support servo initialized\n");
-
-  auto elbow_servo =
-    hal::actuator::dynamixel_servo_protocol_1(uart, clock, elbow_config);
-  hal::print(*console, "elbow servo initialized\n");
-
-  auto wrist_servo =
-    hal::actuator::dynamixel_servo_protocol_1(uart, clock, wrist_config);
-  hal::print(*console, "wrist servo initialized\n");
-
-  wrist_servo.torque_limit(95.0f);
+  wrist_servo.torque_limit(0.95f);
   wrist_servo.torque_enable(true);
-  wrist_servo.speed(15.0f);
+  wrist_servo.moving_speed(15 * rev / min);
   wrist_servo.led(false);
 
-  elbow_servo.torque_limit(90.0f);
+  elbow_servo.torque_limit(0.90f);
   elbow_servo.torque_enable(true);
-  elbow_servo.speed(10.0f);
+  elbow_servo.moving_speed(10 * rev / min);
   elbow_servo.led(false);
 
-  shoulder_lead_servo.torque_limit(95.0f);
+  shoulder_lead_servo.torque_limit(0.95f);
   shoulder_lead_servo.torque_enable(true);
-  shoulder_lead_servo.speed(10.0f);
+  shoulder_lead_servo.moving_speed(10 * rev / min);
   shoulder_lead_servo.led(false);
 
-  shoulder_support_servo.torque_limit(95.0f);
+  // The support servo's torque turns on with its first move
+  shoulder_support_servo.torque_limit(0.95f);
   shoulder_support_servo.torque_enable(false);
-  shoulder_support_servo.speed(10.0f);
+  shoulder_support_servo.moving_speed(10 * rev / min);
   shoulder_support_servo.led(false);
 
-  hal::print(*console, "Motors initialized\n");
+  joint base{ .target = 0 * deg };
+  joint shoulder{ .target = servo_center };
+  // The shoulder's second servo, which faces the first, so it turns the other
+  // way
+  joint support{ .target = servo_center };
+  joint elbow{ .target = 210 * deg };
+  joint wrist{ .target = 185 * deg };
 
-  do {
-    try {
-      elbow_servo.queue_position(210.0f);
-      wrist_servo.queue_position(185.0f);
-      shoulder_lead_servo.queue_position(150.0f);
-      shoulder_support_servo.queue_position(150.0f);
-      hal::actuator::dynamixel_servo_protocol_1::broadcast_execute_action(uart);
-      hal::print(*console, "Servos in postion for 4 seconds\n");
-      hal::delay(*clock, 4s);
+  // Move to the starting pose, trying until every servo has its position
+  while (true) {
+    auto const result = attempt([&] {
+      elbow_servo.queue_position(elbow.target);
+      wrist_servo.queue_position(wrist.target);
+      shoulder_lead_servo.queue_position(shoulder.target);
+      shoulder_support_servo.queue_position(support.target);
+      servo_bus.action();
+      return status::ok;
+    });
+    if (result == status::ok) {
       break;
-    } catch (hal::timed_out const&) {
-      hal::print<32>(*console, "❌  %s\n", timeout);
-    } catch (hal::io_error const&) {
-      hal::print<32>(*console, "❌  %s\n", io_error);
-    } catch (...) {
-      hal::print<16>(*console, "%s\n", unkown);
     }
-  } while (true);
-#endif
+    hal::print<32>(*console, "❌  %s\n", emoji(result));
+  }
+  hal::write(*console, "Servos moving to the starting pose for 4 seconds\n");
+  hal::sleep_for(4s);
 
-#if KEEP_MIMIC
   // ===========================================================================
-  // Setup Mimic Controller
+  // Set up the controllers
   // ===========================================================================
-  auto i2c_mux = hal::expander::tca9548a(*i2c);
-  std::bitset<8> init_ports{ 0x00 };
-  init_ports.set(0);
-  i2c_mux.set_ports(init_ports);
-  hal::sensor::as5600 hall_sensor(i2c);
+  hal::expander::tca9548a i2c_mux(resources::i2c(), lock);
+  controller mimic(i2c_mux, 0, mimic_to_servo);
+  controller throttle(i2c_mux, 4, throttle_to_servo);
 
-  spin_offset = hall_sensor.raw_angle();
+  // The base's rotation is measured from where each controller's base is now,
+  // so both first readings leave the target at 0
+  for (auto* const each : { &mimic, &throttle }) {
+    base.follow(each->base, [each](hal::microdegrees p_angle) {
+      return each->rotation.update(p_angle);
+    });
+  }
 
-  init_ports.set(0, false);
-  init_ports.set(4);
-  i2c_mux.set_ports(init_ports);
-  t_spin_offset = hall_sensor.raw_angle();
+  constexpr auto venting_time = 4s;
+  auto venting_deadline = clock->uptime();
 
-#endif
-
-  hal::degrees prev_spin = 0;
-  hal::degrees prev_t_spin = 0;
-  int8_t rotations = 0;
-  int8_t t_rotations = 0;
-
-  hal::print(*console, CLEAR_SCREEN);
+  hal::write(*console, clear_screen);
 
   while (true) {
-    // If you see flickering, change CLEAR_SCREEN to CURSOR_HOME
-    hal::print(*console, CURSOR_HOME);
-    status_led->level(pump_button.level());
-
-#if KEEP_MIMIC
-    using namespace std::literals;
-    using namespace hal;
-
-    bool const mimic_controls = control_switch->level();
     // =========================================================================
-    // Measure Mimic
+    // Read the controller the switch selects
     // =========================================================================
-    size_t port_start;
-    if (mimic_controls) {
-      port_start = 0;
-    } else {
-      port_start = 4;
-    }
-    std::array<hal::degrees, 8> sensors_angles;
-    for (size_t i = port_start; i < (port_start + 4); i++) {
-      std::bitset<8> ports{ 0x00 };
-      ports.set(i);
-      i2c_mux.set_ports(ports);
+    controller& active = control_switch->level() ? mimic : throttle;
 
-      auto magnet_status = hall_sensor.magnet_status();
-      if (magnet_status.detected) {
-        sensors_angles[i] = hall_sensor.raw_angle();
-      }
-    }
+    base.follow(active.base, [&active](hal::microdegrees p_angle) {
+      return active.rotation.update(p_angle);
+    });
+    shoulder.follow(active.shoulder, [&active](hal::microdegrees p_angle) {
+      constexpr hal::microdegrees lowest_shoulder = 100 * deg;
+      return std::max(active.to_servo(p_angle), lowest_shoulder);
+    });
+    elbow.follow(active.elbow, active.to_servo);
+    wrist.follow(active.wrist, active.to_servo);
+    support.target = (2 * servo_center) - shoulder.target;
+    support.sensor = shoulder.sensor;
+
     // =========================================================================
-    // Pass angles to mimic
+    // Move the arm
     // =========================================================================
-    [[maybe_unused]] hal::degrees shoulder_angle;
-    [[maybe_unused]] hal::degrees elbow_angle;
-    [[maybe_unused]] hal::degrees wrist_angle;
-    hal::degrees spin;
+    base.motor = attempt([&] {
+      // 7.5 rpm
+      base_motor.position(base.target, 45 * deg / s);
+      return status::ok;
+    });
+    elbow.motor = attempt([&] {
+      elbow_servo.queue_position(elbow.target);
+      return status::ok;
+    });
+    wrist.motor = attempt([&] {
+      wrist_servo.queue_position(wrist.target);
+      return status::ok;
+    });
+    shoulder.motor = queue_shoulder(shoulder_lead_servo, shoulder.target);
+    support.motor = queue_shoulder(shoulder_support_servo, support.target);
+    // Starts every move that was queued
+    servo_bus.action();
 
-    if (mimic_controls) {
-
-      shoulder_angle =
-        process_angle(sensors_angles[angle_select::shoulder_angle], 150.0f);
-
-      elbow_angle =
-        process_angle(sensors_angles[angle_select::elbow_angle], 150.0f);
-
-      wrist_angle =
-        process_angle(sensors_angles[angle_select::wrist_angle], 150.0f);
-
-      if (prev_spin > 315 && sensors_angles[angle_select::spin] < 45) {
-        rotations--;
-      }
-      if (prev_spin < 45 && sensors_angles[angle_select::spin] > 315) {
-        rotations++;
-      }
-
-      spin =
-        (360 * rotations) - (sensors_angles[angle_select::spin] - spin_offset);
-
-      prev_spin = sensors_angles[angle_select::spin];
-    } else {
-      shoulder_angle = process_throttle_angle(
-        sensors_angles[angle_select::t_shoulder], 150.0f);
-
-      elbow_angle =
-        process_throttle_angle(sensors_angles[angle_select::t_elbow], 150.0f);
-
-      wrist_angle =
-        process_throttle_angle(sensors_angles[angle_select::t_wrist], 150.0f);
-
-      if (prev_t_spin > 315 && sensors_angles[angle_select::t_spin] < 45) {
-        t_rotations--;
-      }
-      if (prev_t_spin < 45 && sensors_angles[angle_select::t_spin] > 315) {
-        t_rotations++;
-      }
-      spin = (360 * t_rotations) -
-             (sensors_angles[angle_select::t_spin] - t_spin_offset);
-
-      prev_t_spin = sensors_angles[angle_select::t_spin];
-    }
-    shoulder_angle = std::clamp(shoulder_angle, 100.0f, 360.0f);
-#endif
-
-#if KEEP_ARM
-    spin_servo.position_control(spin, 7.5f);
-    int servo_step = 0;
-
-    try {
-      elbow_servo.queue_position(elbow_angle);
-      servo_step++;
-
-      e_status = success;
-    } catch (hal::timed_out const&) {
-      e_status = timeout;
-    } catch (hal::io_error const&) {
-      e_status = io_error;
-    } catch (...) {
-      e_status = unkown;
-    }
-
-    try {
-      wrist_servo.queue_position(wrist_angle);
-      servo_step++;
-      w_status = success;
-    } catch (hal::timed_out const&) {
-      w_status = timeout;
-    } catch (hal::io_error const&) {
-      w_status = io_error;
-    } catch (...) {
-      w_status = unkown;
-    }
-
-    try {
-      shoulder_lead_servo.queue_position(shoulder_angle);
-      if (shoulder_lead_servo.last_error_code() & (1U << 5U)) {
-        shoulder_lead_servo.torque_enable(false);
-        shoulder_lead_servo.torque_limit(100.0f);
-        shoulder_lead_servo.torque_enable(true);
-        shoulder_lead_servo.queue_position(shoulder_angle);
-      }
-      servo_step++;
-      s_status = success;
-    } catch (hal::timed_out const&) {
-      s_status = timeout;
-    } catch (hal::io_error const&) {
-      s_status = io_error;
-    } catch (...) {
-      s_status = unkown;
-    }
-
-    try {
-      auto const reverse_angle = 300 - shoulder_angle;
-      shoulder_support_servo.queue_position(reverse_angle);
-      if (shoulder_support_servo.last_error_code() & (1U << 5U)) {
-        shoulder_support_servo.torque_enable(false);
-        shoulder_support_servo.torque_limit(100.0f);
-        shoulder_support_servo.torque_enable(true);
-        shoulder_support_servo.queue_position(reverse_angle);
-      }
-      servo_step++;
-
-      o_status = success;
-
-    } catch (hal::timed_out const&) {
-      o_status = timeout;
-    } catch (hal::io_error const&) {
-      o_status = io_error;
-    } catch (...) {
-      o_status = unkown;
-    }
-
-    try {
-      if (servo_step > 0) {
-        actuator::dynamixel_servo_protocol_1::broadcast_execute_action(uart);
-        b_status = success;
-      } else {
-        b_status = "X";
-      }
-    } catch (hal::timed_out const&) {
-      b_status = timeout;
-    } catch (hal::io_error const&) {
-      b_status = io_error;
-    } catch (...) {
-      b_status = unkown;
-    }
-#endif
-
-#if KEEP_PUMP
     // =========================================================================
-    // Handle Pump
+    // Run the pump
     // =========================================================================
-    if (pump_button.level()) {
-      inflation_deadline = hal::future_deadline(*clock, inflation_time);
-      pump_power->level(true);
-      valve_open->level(false);
-      current_pump_mode = pump_state::pumping;
-    } else {
-      pump_power->level(false);
-      if (inflation_deadline > clock->uptime()) {
-        valve_open->level(true);
-        current_pump_mode = pump_state::atmosphere;
-      } else {
-        valve_open->level(false);
-        current_pump_mode = pump_state::idle;
-      }
+    bool const pump_button_pressed = not pump_button->level();
+    status_led->level(pump_button_pressed);
+
+    auto pump = pump_state::idle;
+    if (pump_button_pressed) {
+      venting_deadline = hal::future_deadline(*clock, venting_time);
+      pump = pump_state::pumping;
+    } else if (clock->uptime() < venting_deadline) {
+      pump = pump_state::venting;
     }
-#endif
+    pump_power->level(pump == pump_state::pumping);
+    valve_open->level(pump == pump_state::venting);
 
-    // 2. Print Mimic Section
-    hal::print(*console, "========================================\n");
-    hal::print(*console, "    OpenSauce2026 Robot Arm DASHBOARD   \n");
-    hal::print(*console, "========================================\n");
-
-    // 3. Unified Joint Display (Works whether ARM is kept or not)
-    // We use the macro to decide if we show [emoji][binary] or nothing
-    hal::print<64>(*console,
-                   " Elbow: %5d° [0x%02X] %s \n",
-                   static_cast<int>(elbow_angle),
-                   ARM_INFO(elbow_servo.last_error_code()),
-                   e_status);
-    hal::print<64>(*console,
-                   " Wrist: %5d° [0x%02X] %s \n",
-                   static_cast<int>(wrist_angle),
-                   ARM_INFO(wrist_servo.last_error_code()),
-                   w_status);
-    hal::print<64>(*console,
-                   " Lead:  %5d° [0x%02X] %s \n",
-                   static_cast<int>(shoulder_angle),
-                   ARM_INFO(shoulder_lead_servo.last_error_code()),
-                   s_status);
-    hal::print<64>(*console,
-                   " Supp:  %5d° [0x%02X] %s \n",
-                   static_cast<int>(300 - shoulder_angle),
-                   ARM_INFO(shoulder_support_servo.last_error_code()),
-                   o_status);
-    hal::print<64>(*console,
-                   " Spin:  %5d° [0x%02X] %s \n",
-                   static_cast<int>(spin),
-                   0,
-                   success);
-
-    // 4. Pump Dashboard Section
-    hal::print(*console, "----------------------------------------\n");
-    hal::print(*console, " PUMP: ");
-    switch (current_pump_mode) {
-      case pump_state::pumping:
-        hal::print(*console, "🫳 [PUMPING]");
-        break;
-      case pump_state::atmosphere:
-        hal::print(*console, "🌬️ [VENTING] ");
-        break;
-      case pump_state::idle:
-        hal::print(*console, "💤 [IDLE]    ");
-        break;
-    }
-
-    hal::print(*console, "\n========================================\n");
-  }
-}
-
-extern "C"
-{
-  [[gnu::noreturn]] void _exit(int p_status)
-  {
-    [[maybe_unused]] int volatile status = p_status;
-    while (true) {
-      continue;
-    }
+    // =========================================================================
+    // Print the dashboard
+    // =========================================================================
+    // If lines are left over from an earlier print, change cursor_home to
+    // clear_screen
+    hal::write(*console, cursor_home);
+    hal::write(*console, "========================================\n");
+    hal::write(*console, "    OpenSauce2026 Robot Arm DASHBOARD   \n");
+    hal::write(*console, "========================================\n");
+    print_joint(*console, "Elbow:", elbow, elbow_servo.error().flags);
+    print_joint(*console, "Wrist:", wrist, wrist_servo.error().flags);
+    print_joint(*console, "Lead:", shoulder, shoulder_lead_servo.error().flags);
+    print_joint(
+      *console, "Supp:", support, shoulder_support_servo.error().flags);
+    // The base motor's replies to moves don't carry error flags
+    print_joint(*console, "Spin:", base, 0);
+    hal::write(*console, "----------------------------------------\n");
+    hal::write(*console, " PUMP: ");
+    hal::write(*console, label(pump));
+    hal::write(*console, "\n========================================\n");
   }
 }
