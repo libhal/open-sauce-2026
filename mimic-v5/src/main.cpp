@@ -31,9 +31,9 @@ using mp_units::si::unit_symbols::s;
 
 // ANSI escape codes for the terminal
 /// Clears the screen and moves the cursor to the top left
-constexpr std::string_view clear_screen = "\x1B[2J\x1B[H";
+constexpr char const* clear_screen = "\x1B[2J\x1B[H";
 /// Moves the cursor to the top left without clearing, to avoid flicker
-constexpr std::string_view cursor_home = "\x1B[H";
+constexpr char const* cursor_home = "\x1B[H";
 
 /// How the latest exchange with a device went
 enum class status : hal::u8
@@ -276,7 +276,7 @@ enum class pump_state : hal::u8
   venting,
 };
 
-constexpr std::string_view label(pump_state p_state)
+constexpr char const* label(pump_state p_state)
 {
   switch (p_state) {
     case pump_state::pumping:
@@ -291,18 +291,16 @@ constexpr std::string_view label(pump_state p_state)
 
 /// Print a joint's line of the dashboard: the target, the servo's error flags,
 /// then how the motor and the controller's encoder are doing
-void print_joint(hal::serial& p_console,
-                 char const* p_name,
+void print_joint(char const* p_name,
                  joint const& p_joint,
                  hal::byte p_error_flags)
 {
-  hal::print<96>(p_console,
-                 " %-6s %5" PRId64 "° [0x%02" PRIX8 "] %s %s \n",
-                 p_name,
-                 hal::to_degrees(p_joint.target).numerical_value_in(deg),
-                 p_error_flags,
-                 emoji(p_joint.motor),
-                 emoji(p_joint.sensor));
+  std::printf(" %-6s %5" PRId64 "° [0x%02" PRIX8 "] %s %s \n",
+              p_name,
+              hal::to_degrees(p_joint.target).numerical_value_in(deg),
+              p_error_flags,
+              emoji(p_joint.motor),
+              emoji(p_joint.sensor));
 }
 }  // namespace
 
@@ -313,8 +311,7 @@ int main()
   initialize_platform();
 
   auto const clock = resources::clock();
-  auto const console = resources::console();
-  hal::write(*console, "OpenSauce Mimic/Robot Arm Application Starting...\n");
+  std::printf("OpenSauce Mimic/Robot Arm Application Starting...\n");
 
   auto const status_led = resources::status_led();
   auto const control_switch = resources::control_switch();
@@ -328,7 +325,7 @@ int main()
   // ===========================================================================
   // Set up the robotic arm
   // ===========================================================================
-  hal::write(*console, "Starting the base motor...\n");
+  std::printf("Starting the base motor...\n");
   // An RMD-X7, whose gearbox turns the output once per 6 turns of the motor
   hal::actuator::rmd_drc base_motor(resources::can_transceiver(),
                                     resources::can_interrupt(),
@@ -337,7 +334,7 @@ int main()
                                     lock,
                                     { .id = 1, .gear_ratio = 6 });
 
-  hal::write(*console, "Starting the servos...\n");
+  std::printf("Starting the servos...\n");
   hal::actuator::dynamixel servo_bus(
     resources::servo_serial(), clock, lock, {});
   servo shoulder_lead_servo(servo_bus, 1);
@@ -387,9 +384,9 @@ int main()
     if (result == status::ok) {
       break;
     }
-    hal::print<32>(*console, "❌  %s\n", emoji(result));
+    std::printf("❌  %s\n", emoji(result));
   }
-  hal::write(*console, "Servos moving to the starting pose for 4 seconds\n");
+  std::printf("Servos moving to the starting pose for 4 seconds\n");
   hal::sleep_for(4s);
 
   // ===========================================================================
@@ -410,7 +407,7 @@ int main()
   constexpr auto venting_time = 4s;
   auto venting_deadline = clock->uptime();
 
-  hal::write(*console, clear_screen);
+  std::printf("%s", clear_screen);
 
   while (true) {
     // =========================================================================
@@ -472,20 +469,18 @@ int main()
     // =========================================================================
     // If lines are left over from an earlier print, change cursor_home to
     // clear_screen
-    hal::write(*console, cursor_home);
-    hal::write(*console, "========================================\n");
-    hal::write(*console, "    OpenSauce2026 Robot Arm DASHBOARD   \n");
-    hal::write(*console, "========================================\n");
-    print_joint(*console, "Elbow:", elbow, elbow_servo.error().flags);
-    print_joint(*console, "Wrist:", wrist, wrist_servo.error().flags);
-    print_joint(*console, "Lead:", shoulder, shoulder_lead_servo.error().flags);
-    print_joint(
-      *console, "Supp:", support, shoulder_support_servo.error().flags);
+    std::printf("%s", cursor_home);
+    std::printf("========================================\n");
+    std::printf("    OpenSauce2026 Robot Arm DASHBOARD   \n");
+    std::printf("========================================\n");
+    print_joint("Elbow:", elbow, elbow_servo.error().flags);
+    print_joint("Wrist:", wrist, wrist_servo.error().flags);
+    print_joint("Lead:", shoulder, shoulder_lead_servo.error().flags);
+    print_joint("Supp:", support, shoulder_support_servo.error().flags);
     // The base motor's replies to moves don't carry error flags
-    print_joint(*console, "Spin:", base, 0);
-    hal::write(*console, "----------------------------------------\n");
-    hal::write(*console, " PUMP: ");
-    hal::write(*console, label(pump));
-    hal::write(*console, "\n========================================\n");
+    print_joint("Spin:", base, 0);
+    std::printf("----------------------------------------\n");
+    std::printf(" PUMP: %s\n", label(pump));
+    std::printf("========================================\n");
   }
 }

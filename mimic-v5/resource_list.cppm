@@ -24,8 +24,6 @@ export namespace resources {
 hal::static_ref<hal::steady_clock> clock();
 /// Lit while the pump button is pressed
 hal::static_ref<hal::output_pin> status_led();
-/// The dashboard, at 115,200 baud
-hal::static_ref<hal::serial> console();
 
 /// The Dynamixel servos' bus, at 57,600 baud
 hal::static_ref<hal::serial> servo_serial();
@@ -49,7 +47,8 @@ hal::static_ref<hal::output_pin> pump_power();
 hal::static_ref<hal::output_pin> valve_control();
 }  // namespace resources
 
-/// Set up the clocks and the waiter. Implemented by the platform file.
+/// Set up the clocks and the waiter, and connect std::printf() to the console,
+/// at 115,200 baud. Implemented by the platform file.
 export void initialize_platform();
 
 /// Stop the pump and blink the status LED forever. Called when the program

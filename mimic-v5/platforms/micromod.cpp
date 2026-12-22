@@ -25,6 +25,9 @@ import hal.micromod;
 void initialize_platform()
 {
   hal::micromod::initialize_platform();
+  // Nothing reads the console, so its buffer is as small as it can be
+  static std::array<hal::byte, 1> receive_buffer{};
+  hal::micromod::connect_stdio(receive_buffer);
 }
 
 namespace resources {
@@ -38,15 +41,6 @@ hal::static_ref<hal::steady_clock> clock()
 hal::static_ref<hal::output_pin> status_led()
 {
   return hal::micromod::led();
-}
-
-hal::static_ref<hal::serial> console()
-{
-  // Nothing reads the console, so its buffer is as small as it can be
-  static std::array<hal::byte, 1> receive_buffer{};
-  auto const port = hal::micromod::console(receive_buffer);
-  port->configure({ .baud_rate = 115'200 * Hz });
-  return port;
 }
 
 hal::static_ref<hal::serial> servo_serial()

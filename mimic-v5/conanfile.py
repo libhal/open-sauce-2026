@@ -44,7 +44,7 @@ class mimic(ConanFile):
         self.requires("libhal/[>=5.0.0-alpha.41 <6, include_prerelease]")
         self.requires("libhal-util/[>=6.0.0-alpha.26 <7, include_prerelease]")
         self.requires(
-            "libhal-micromod/[>=2.0.0-alpha.1 <3, include_prerelease]")
+            "libhal-micromod/[>=2.0.0-alpha.4 <3, include_prerelease]")
         self.requires(
             "libhal-actuator/[>=2.0.0-alpha.11 <3, include_prerelease]")
         self.requires(
