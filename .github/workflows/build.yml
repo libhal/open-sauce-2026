@@ -15,3 +15,26 @@ jobs:
       compiler_profile: hal/tc/llvm
       platform_profile: hal/mcu/stm32f103c8
     secrets: inherit
+
+  # The same application on libhal 5
+  mimic_v5:
+    name: 🐉 LLVM mimic-v5 for mod-stm32f1-v4
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 📥 Install Conan 2.33.0
+        run: pipx install conan==2.33.0
+
+      - name: 📡 Install libhal conan config
+        run: conan config install https://github.com/libhal/conan-config2.git
+
+      - name: 📡 Set up libhal
+        run: conan hal setup
+
+      - name: 🏗️ Build mimic-v5
+        run: >-
+          conan build mimic-v5
+          -pr:a hal/tc/llvm-23 -pr:h hal/bsp/mod-stm32f1-v4
+          --build=missing
