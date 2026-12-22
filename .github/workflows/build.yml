@@ -7,6 +7,11 @@ on:
     branches:
       - main
 
+# A new push to a branch cancels that branch's older run.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   app_check_stm32f103c8:
     uses: libhal/ci/.github/workflows/app_builder2.yml@5.x.y
